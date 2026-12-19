@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import threading
+
 import signal_once as S
 
 CANDLES = max(800, min(6000, int(os.getenv("HS_CANDLES") or 4500)))
@@ -26,6 +28,7 @@ UA = {"User-Agent": "Mozilla/5.0 (compatible; signal-study)"}
 # (name, class, yahoo symbol, stooq symbol)
 MARKETS = (
     [(s, "crypto", None, None) for s in ("BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "LTCUSDT", "TRXUSDT", "LINKUSDT", "SOLUSDT")]
+    + [("EURUSDT", "forex", None, None), ("GBPUSDT", "forex", None, None), ("AUDUSDT", "forex", None, None), ("PAXGUSDT", "commodities", None, None)]
     + [("EURUSD", "forex", "EURUSD=X", "eurusd"), ("GBPUSD", "forex", "GBPUSD=X", "gbpusd"), ("USDJPY", "forex", "JPY=X", "usdjpy"),
        ("AUDUSD", "forex", "AUDUSD=X", "audusd"), ("USDCAD", "forex", "CAD=X", "usdcad"), ("USDCHF", "forex", "CHF=X", "usdchf"),
        ("NZDUSD", "forex", "NZDUSD=X", "nzdusd")]
@@ -36,9 +39,24 @@ MARKETS = (
 )
 
 
-def http(url):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40) as r:
-        return r.read().decode()
+_dead, _lock, _last = {}, threading.Lock(), [0.0]
+
+
+def http(url, pace=0.0):
+    """Download with a short timeout. After two failures a host is skipped so the run does not sit waiting."""
+    host = urllib.parse.urlparse(url).netloc
+    if _dead.get(host, 0) >= 2:
+        raise RuntimeError(f"{host} unreachable from this runner (skipped)")
+    if pace:
+        with _lock:                                   # free plans limit requests per minute
+            time.sleep(max(0.0, _last[0] + pace - time.time()))
+            _last[0] = time.time()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+            return r.read().decode()
+    except Exception:
+        _dead[host] = _dead.get(host, 0) + 1
+        raise
 
 
 def pack(rows):
@@ -69,6 +87,25 @@ def stooq(code):
     return pack(out)
 
 
+TD = {"EURUSD": "EUR/USD", "GBPUSD": "GBP/USD", "USDJPY": "USD/JPY", "AUDUSD": "AUD/USD", "USDCAD": "USD/CAD", "USDCHF": "USD/CHF",
+      # indices and commodities are not on the free plan, so use US-listed ETFs that track them
+      "NZDUSD": "NZD/USD", "S&P 500": "SPY", "Nasdaq 100": "QQQ", "Dow Jones": "DIA", "FTSE 100": "EWU", "Nikkei 225": "EWJ",
+      "DAX": "EWG", "Gold": "GLD", "Crude oil": "USO"}
+
+
+def twelve(name):
+    key = os.getenv("TWELVEDATA_KEY")
+    if not key:
+        raise RuntimeError("no TWELVEDATA_KEY")
+    j = json.loads(http(f"https://api.twelvedata.com/time_series?symbol={urllib.parse.quote(TD.get(name, name))}"
+                        f"&interval=1day&outputsize=5000&apikey={key}", pace=8.0))
+    if "values" not in j:
+        raise RuntimeError(str(j.get("message", "no data"))[:80])
+    v = j["values"][::-1]
+    return pack([(i, float(x["open"]), float(x["high"]), float(x["low"]), float(x["close"]), float(x.get("volume") or 0),
+                  float(x.get("volume") or 0) / 2) for i, x in enumerate(v)])
+
+
 def binance_daily(sym):
     rows, end = [], None
     while len(rows) < CANDLES + 1:
@@ -84,7 +121,7 @@ def binance_daily(sym):
 
 def load(m):
     name, cls, ysym, ssym = m
-    fetchers = [lambda: binance_daily(name)] if cls == "crypto" else [lambda: yahoo(ysym), lambda: stooq(ssym)]
+    fetchers = [lambda: binance_daily(name)] if ysym is None else [lambda: twelve(name), lambda: yahoo(ysym), lambda: stooq(ssym)]
     for f in fetchers:
         try:
             D = f()
@@ -111,7 +148,7 @@ def norm(cat, text):
     return f"{cat}: " + re.sub(r"\s+", " ", re.sub(r"[\d.,]+%?", "#", text.split(" (")[0])).strip()
 
 
-def study(D):
+def study(D, reg=None):
     n = len(D["c"])
     split = int(n * SPLIT)
     sig, base, free = [], [], WINDOW
@@ -126,7 +163,9 @@ def study(D):
             base.append({"side": side, "R": R, "oos": i >= split})
             if abs(r["score"]) >= S.PRE_SCORE and (r["score"] > 0) == (side == "BUY") and i >= free:
                 con = [norm(c, t) for c, items in r["parts"].items() for p, t in items if (p > 0) == (side == "BUY") and p != 0]
-                sig.append({"side": side, "R": R, "oos": i >= split, "con": con})
+                day = D["t"][i] // 86400000 - 1                  # trend known at the previous daily close
+                gate = None if reg is None or day not in reg else reg[day] == (side == "BUY")
+                sig.append({"side": side, "R": R, "oos": i >= split, "con": con, "gate": gate})
                 free = jend + 1                              # one signal at a time per market
     return sig, base
 
@@ -151,8 +190,13 @@ def main():
     data = [(n, c, D) for n, c, D in loaded if D]
     print(f"loaded {len(data)} / {len(MARKETS)} markets in {time.time() - t0:.0f}s; failed: {failed}", flush=True)
     by = {}
+    btc = next((D for n, c, D in data if n == "BTCUSDT"), None)
+    reg = None
+    if btc:
+        e50, e200 = S.ema(btc["c"], 50), S.ema(btc["c"], 200)
+        reg = {btc["t"][i] // 86400000: e50[i] > e200[i] for i in range(200, len(btc["c"]))}
     for name, cls, D in data:
-        sig, base = study(D)
+        sig, base = study(D, reg if cls == "crypto" else None)
         b = by.setdefault(cls, {"sig": [], "base": [], "n": 0, "years": 0.0})
         b["sig"] += sig
         b["base"] += base
@@ -190,12 +234,20 @@ def main():
     sc = ["<b>Concept scorecard</b> · each concept alone, trades where it supported the signal (older R / newer R)"]
     fmt = lambda r: f"{html.escape(r[1])}: {r[3]['n']} · {r[3]['wr']:.0f}% · {r[3]['ex']:+.2f}R / {r[2]['ex']:+.2f}R"
     if rows:
-        sc += ["Best newer results:"] + [fmt(r) for r in rows[:8]] + ["", "Worst newer results:"] + [fmt(r) for r in rows[-6:]]
+        if len(rows) <= 14:
+            sc += [fmt(r) for r in rows]
+        else:
+            sc += ["Best newer results:"] + [fmt(r) for r in rows[:8]] + ["", "Worst newer results:"] + [fmt(r) for r in rows[-6:]]
     else:
         sc.append("No concept had 60 or more trades in both periods. Run again with step 1 for more trades.")
     blocks.append("\n".join(sc))
+    gated = [t for t in allsig if t.get("gate") is True]
     verdict = [f"<b>Summary</b>", line("All rules, older", ins), line("All rules, newer", oos), line("Control (long and short at every step, newer)", ctl),
                f"Concepts positive in BOTH periods: {len(both)} of {len(rows)} tested."]
+    if gated:
+        verdict.append(line("Crypto with BTC regime gate, older", st([t for t in gated if not t["oos"]])))
+        verdict.append(line("Crypto with BTC regime gate, newer", st([t for t in gated if t["oos"]])))
+        verdict.append("(Gate: BUY only when the BTC daily trend is up, SELL only when it is down.)")
     if oos and ctl:
         verdict.append(("The rules beat the control by " if oos["ex"] > ctl["ex"] else "The rules did NOT beat the control: ")
                        + f"{oos['ex'] - ctl['ex']:+.2f}R per trade in the newer period.")
