@@ -28,6 +28,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_STATUS_TOKEN: ${{ secrets.TELEGRAM_STATUS_TOKEN }}
           TELEGRAM_STATUS_CHAT_ID: ${{ secrets.TELEGRAM_STATUS_CHAT_ID }}
+          TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
           HS_CANDLES: ${{ github.event.inputs.candles }}
           HS_STEP: ${{ github.event.inputs.step }}
         run: python history.py
