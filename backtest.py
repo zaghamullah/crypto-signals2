@@ -16,6 +16,15 @@ COINS = max(3, min(60, int(os.getenv("BT_COINS") or 25)))
 CANDLES = max(600, min(4000, int(os.getenv("BT_CANDLES") or 2000)))
 STEP, HORIZON, WINDOW, SPLIT = 2, 72, 300, 0.6
 MODES = ("atr", "smc")
+REG = {}
+
+
+def btc_regime():
+    """BTC daily trend (EMA50 above EMA200) by day; used with the previous day's value so nothing looks ahead."""
+    rows = S.binance("/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000")[:-1]
+    c = [float(r[4]) for r in rows]
+    e50, e200 = S.ema(c, 50), S.ema(c, 200)
+    return {int(rows[i][0]) // 86400000: e50[i] > e200[i] for i in range(200, len(c))}
 
 
 def fetch(sym):
@@ -76,8 +85,9 @@ def simulate(sym, D):
                 if res is None:
                     j = min(i + HORIZON, n - 1)
                     res = ((D["c"][j] - entry) if buy else (entry - D["c"][j])) / dist
+                day = D["t"][i] // 86400000 - 1
                 out[m].append({"side": side, "score": abs(sc), "R": res, "pct": res * dist / entry * 100,
-                               "oos": i >= split, "con": con})
+                               "oos": i >= split, "con": con, "gate": (REG[day] == buy) if day in REG else None})
                 free[m] = j + 1
         i += STEP
     return out
@@ -116,6 +126,10 @@ def main():
     syms = S.get_top_symbols(COINS)
     with ThreadPoolExecutor(max_workers=4) as ex:
         data = list(ex.map(fetch, syms))
+    try:
+        REG.update(btc_regime())
+    except Exception as e:
+        print("BTC regime unavailable:", e)
     trades = {m: [] for m in MODES}
     for sym, D in zip(syms, data):
         if len(D["c"]) > WINDOW + 50:
@@ -130,6 +144,12 @@ def main():
               + "\nR = multiples of each trade's own stop. %/trade is the average price move, so the two modes compare fairly."]
     blocks.append("<b>By direction</b>\n" + "\n".join(
         row(f"{names[m].split(' ')[0]} {sd}", st([t for t in trades[m] if t["side"] == sd])) for m in MODES for sd in ("BUY", "SELL")))
+    if REG:
+        g = lambda m, sd=None: st([t for t in trades[m] if t["gate"] is True and (sd is None or t["side"] == sd)])
+        blocks.append("<b>With BTC regime gate</b> (BUY only when the BTC daily trend is up, SELL only when it is down)\n"
+                      + "\n".join(row(f"{names[m].split(' ')[0]} gated", g(m)) for m in MODES)
+                      + "\n" + row("ATR gated BUY", g("atr", "BUY")) + "\n" + row("ATR gated SELL", g("atr", "SELL"))
+                      + "\nThis period may be mostly one market direction, so a gate that looks good here is not proof. The multi-year History study tests it across bull and bear years.")
     bands = ((S.PRE_SCORE, 34), (35, 44), (45, 999))
     blocks.append("<b>By score (ATR exits)</b>\n" + "\n".join(
         row(f"Score {lo_}{'+' if hi_ == 999 else '-' + str(hi_)}", st([t for t in A if lo_ <= t["score"] <= hi_])) for lo_, hi_ in bands))
