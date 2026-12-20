@@ -47,6 +47,17 @@ def norm(cat, text):
     return f"{cat}: " + re.sub(r"\s+", " ", re.sub(r"[\d.,]+%?", "#", text.split(" (")[0])).strip()
 
 
+def trend_flags(c, i, buy):
+    """Does the trend of this coin on 4h / 12h / 1d (sampled from the 1h closes up to candle i) agree with the trade?"""
+    want, out = (1 if buy else -1), {}
+    for name, k in (("4h", 4), ("12h", 12), ("1d", 24)):
+        idx = list(range(i, -1, -k))[:120][::-1]
+        out[name] = (S.trend_dir([c[j] for j in idx]) == want) if len(idx) >= 35 else None
+    have = [v for v in out.values() if v is not None]
+    out["majority"] = (sum(have) * 2 > len(have)) if len(have) >= 2 else None
+    return out
+
+
 def simulate(sym, D):
     """Both exit modes share every analysis; each mode runs one trade at a time."""
     n, split = len(D["c"]), int(len(D["c"]) * SPLIT)
@@ -87,7 +98,8 @@ def simulate(sym, D):
                     res = ((D["c"][j] - entry) if buy else (entry - D["c"][j])) / dist
                 day = D["t"][i] // 86400000 - 1
                 out[m].append({"side": side, "score": abs(sc), "R": res, "pct": res * dist / entry * 100,
-                               "oos": i >= split, "con": con, "gate": (REG[day] == buy) if day in REG else None})
+                               "oos": i >= split, "con": con, "gate": (REG[day] == buy) if day in REG else None,
+                               "flags": {**trend_flags(D["c"], i, buy), "btc": (REG[day] == buy) if day in REG else None}})
                 free[m] = j + 1
         i += STEP
     return out
@@ -144,12 +156,14 @@ def main():
               + "\nR = multiples of each trade's own stop. %/trade is the average price move, so the two modes compare fairly."]
     blocks.append("<b>By direction</b>\n" + "\n".join(
         row(f"{names[m].split(' ')[0]} {sd}", st([t for t in trades[m] if t["side"] == sd])) for m in MODES for sd in ("BUY", "SELL")))
-    if REG:
-        g = lambda m, sd=None: st([t for t in trades[m] if t["gate"] is True and (sd is None or t["side"] == sd)])
-        blocks.append("<b>With BTC regime gate</b> (BUY only when the BTC daily trend is up, SELL only when it is down)\n"
-                      + "\n".join(row(f"{names[m].split(' ')[0]} gated", g(m)) for m in MODES)
-                      + "\n" + row("ATR gated BUY", g("atr", "BUY")) + "\n" + row("ATR gated SELL", g("atr", "SELL"))
-                      + "\nThis period may be mostly one market direction, so a gate that looks good here is not proof. The multi-year History study tests it across bull and bear years.")
+    lab = []
+    for key, label in (("4h", "This coin's 4h trend"), ("12h", "This coin's 12h trend"), ("1d", "This coin's daily trend"),
+                       ("majority", "Majority of 4h / 12h / 1d"), ("btc", "BTC daily trend (EMA50 vs EMA200)")):
+        yes = st([t for t in A if t["flags"].get(key) is True])
+        no = st([t for t in A if t["flags"].get(key) is False])
+        lab.append(f"{label}\n   agrees: {row('', yes)[2:]}\n   disagrees: {row('', no)[2:]}")
+    blocks.append("<b>Does trend alignment help?</b> (ATR exits; a gate is worth using only if 'agrees' is clearly better than 'disagrees')\n"
+                  + "\n".join(lab) + "\nThis period may be mostly one market direction, so read it together with the History study.")
     bands = ((S.PRE_SCORE, 34), (35, 44), (45, 999))
     blocks.append("<b>By score (ATR exits)</b>\n" + "\n".join(
         row(f"Score {lo_}{'+' if hi_ == 999 else '-' + str(hi_)}", st([t for t in A if lo_ <= t["score"] <= hi_])) for lo_, hi_ in bands))
