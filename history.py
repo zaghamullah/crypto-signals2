@@ -182,6 +182,22 @@ def line(label, s):
     return f"{label}: no data" if not s else f"{label}: {s['n']} · {s['wr']:.0f}% · {s['ex']:+.2f}R"
 
 
+MATCH = []
+
+
+def matched(b):
+    """Control with the SAME long/short mix as the rules (removes the free ride of a rising or falling market)."""
+    rn = [t for t in b["sig"] if t["oos"]]
+    lg = st([t for t in b["base"] if t["oos"] and t["side"] == "BUY"])
+    sh = st([t for t in b["base"] if t["oos"] and t["side"] == "SELL"])
+    if not rn or not lg or not sh:
+        return []
+    pb = sum(1 for t in rn if t["side"] == "BUY") / len(rn)
+    m = pb * lg["ex"] + (1 - pb) * sh["ex"]
+    MATCH.append((len(rn), m))
+    return [f"Same long/short mix as the rules, newer: {m:+.2f}R ({pb:.0%} long)"]
+
+
 def main():
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -216,7 +232,8 @@ def main():
         blocks.append("\n".join([
             f"<b>{cls.upper()}</b> · {b['n']} markets · about {b['years'] / b['n']:.0f} years each",
             line("Rules, older", L(b["sig"], False)), line("Rules, newer", L(b["sig"], True)),
-            line("Always long, newer", L(b["base"], True, "BUY")), line("Always short, newer", L(b["base"], True, "SELL"))]))
+            line("Always long, newer", L(b["base"], True, "BUY")), line("Always short, newer", L(b["base"], True, "SELL"))]
+            + matched(b)))
 
     oos, ins = st([t for t in allsig if t["oos"]]), st([t for t in allsig if not t["oos"]])
     ctl = st([t for c in by.values() for t in c["base"] if t["oos"]])
@@ -231,7 +248,7 @@ def main():
             rows.append((o["ex"], c, a, o))
     rows.sort(reverse=True)
     both = [r for r in rows if r[2]["ex"] > 0 and r[3]["ex"] > 0]
-    sc = ["<b>Concept scorecard</b> · each concept alone, trades where it supported the signal (older R / newer R)"]
+    sc = ["<b>Concept scorecard</b> · each concept alone, trades where it supported the signal (newer R / older R)"]
     fmt = lambda r: f"{html.escape(r[1])}: {r[3]['n']} · {r[3]['wr']:.0f}% · {r[3]['ex']:+.2f}R / {r[2]['ex']:+.2f}R"
     if rows:
         if len(rows) <= 14:
@@ -248,6 +265,10 @@ def main():
         verdict.append(line("Crypto with BTC regime gate, older", st([t for t in gated if not t["oos"]])))
         verdict.append(line("Crypto with BTC regime gate, newer", st([t for t in gated if t["oos"]])))
         verdict.append("(Gate: BUY only when the BTC daily trend is up, SELL only when it is down.)")
+    if oos and MATCH:
+        mm = sum(n * m for n, m in MATCH) / sum(n for n, _ in MATCH)
+        verdict.append(f"Fair control with the rules' own long/short mix (newer): {mm:+.2f}R. "
+                       f"Rules beat it by {oos['ex'] - mm:+.2f}R per trade. This is the number that matters, because a rising market flatters long trades.")
     if oos and ctl:
         verdict.append(("The rules beat the control by " if oos["ex"] > ctl["ex"] else "The rules did NOT beat the control: ")
                        + f"{oos['ex'] - ctl['ex']:+.2f}R per trade in the newer period.")
